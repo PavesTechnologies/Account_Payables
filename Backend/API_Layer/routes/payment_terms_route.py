@@ -24,6 +24,7 @@ from Backend.API_Layer.interface.payment_terms_interface import (
 from Backend.API_Layer.middleware.permission_base_access import has_permissions, permission_based_access
 from Backend.API_Layer.utils.file_validation import validate_upload_file
 from Backend.API_Layer.utils.s3_utils import download_from_s3, view_from_s3
+from Backend.Business_Layer.services.invoice_po_link_service import InvoicePOLinkService
 from Backend.Business_Layer.services.payment_term_compliance_service import (
     EXCEPTION_STATUSES,
     REASON_TEXT,
@@ -144,8 +145,13 @@ def recheck_invoice_payment_terms(invoice_id: int, request: Request):
     A previous Finance verification is kept unless one of its source terms has changed."""
     db = request.state.db
     try:
+        user_id = _user_id(request)
+        # A PO invoice still waiting for its PO (created before the reference was resolved):
+        # link it from the document's own PO number first - exact, vendor-scoped, OPEN-only and
+        # unique, else no change - so the check runs against the persisted PO relationship.
+        InvoicePOLinkService(db).auto_link_invoice_id(invoice_id, user_id)
         service = PaymentTermComplianceService(db)
-        service.evaluate_invoice_id(invoice_id, _user_id(request))
+        service.evaluate_invoice_id(invoice_id, user_id)
         db.commit()
         return service.get_summary(invoice_id)
     except Exception as e:

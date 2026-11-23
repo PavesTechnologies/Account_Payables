@@ -44,6 +44,7 @@ from Backend.API_Layer.utils.validation_progress import (
     skip_remaining_stages,
     update_validation_stage,
 )
+from Backend.Business_Layer.services.invoice_po_link_service import InvoicePOLinkService
 from Backend.Business_Layer.services.payment_term_compliance_service import (
     PaymentTermComplianceService,
     resolve_payment_term_id,
@@ -1634,6 +1635,15 @@ class InvoiceExtractionService:
                 updated_by=created_by,
             )
             invoice_dao.create_invoice(invoice)
+
+            # PO invoice: resolve the printed PO number to the vendor's actual OPEN PO (by id),
+            # before payment terms are evaluated - PO terms are authoritative for a PO invoice.
+            # No unique match -> stays unlinked and visibly flagged (never guessed).
+            InvoicePOLinkService(self.db).auto_link_from_reference(
+                invoice,
+                getattr(getattr(extracted, "reference", None), "po_number", None),
+                created_by,
+            )
 
             # Due date from the payment terms (never the bare invoice date while terms are
             # readable) + the payment-term compliance record - see

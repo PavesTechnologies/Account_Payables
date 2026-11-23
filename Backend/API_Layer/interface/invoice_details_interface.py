@@ -28,6 +28,8 @@ class InvoiceDetailsResponse(BaseModel):
     # InvoiceReviewEditor.jsx in the frontend for the workarounds this closes.
     amount_paid: Decimal
     po_id: int | None
+    # Number of the linked purchase order (from invoice.po_id), for display.
+    po_number: str | None = None
     payment_term_id: int | None
     department_id: int | None
     purchase_category_id: int | None

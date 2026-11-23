@@ -13,7 +13,7 @@ Literal paths are declared before dynamic /{nda_id} paths.
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
 from Backend.API_Layer.interface.nda_interface import (
     ExistingNdaResponse,
@@ -23,6 +23,7 @@ from Backend.API_Layer.interface.nda_interface import (
     NdaGenerateRequest,
     NdaGenerateResponse,
     NdaSendResponse,
+    NdaSignedReplaceResponse,
     NdaSignedUploadResponse,
     NdaStatusUpdateRequest,
     NdaStatusUpdateResponse,
@@ -86,6 +87,7 @@ def _to_dto(nda: VendorNda, include_content: bool = True) -> VendorNdaDTO:
         content_version=nda.content_version or 1,
         content_updated_at=nda.content_updated_at,
         content_updated_by=nda.content_updated_by,
+        signed_document_version=nda.signed_document_version,
     )
 
 
@@ -412,6 +414,86 @@ async def upload_signed_nda_document(
     except HTTPException:
         # S3 upload failures surface as HTTPException from s3_utils - roll back
         # so the NDA is never left marked SIGNED without a stored document.
+        db.rollback()
+        raise
+
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.put(
+    "/{nda_id}/signed-document",
+    response_model=NdaSignedReplaceResponse,
+    dependencies=[Depends(permission_based_access(NDA_UPLOAD_SIGNED))],
+)
+async def replace_signed_nda_document(
+    nda_id: int,
+    http_request: Request,
+    file: UploadFile = File(...),
+    vendor_id: Optional[int] = Form(None),
+    reason: Optional[str] = Form(None),
+):
+    """Replace the signed document of an NDA that already has one (PDF only).
+
+    Same permission bundle and file rules as POST. The NDA moves to SIGNED
+    (pending internal review) - a COMPLETED NDA is never kept COMPLETED on an
+    unreviewed document. The previous document is preserved in S3 and in the
+    audit trail; nothing is changed if the upload fails.
+
+    Responses:
+      * 200 - replaced; ``signed_document_version`` is the new revision
+      * 400 - missing filename / empty / oversized file
+      * 404 - no such NDA, or it does not belong to ``vendor_id``
+      * 415 - not a PDF
+      * 422 - the NDA has no signed document yet, or is in a state that
+              cannot be replaced (NOT_REQUIRED / PENDING / SENT / EXPIRED)
+    """
+
+    db = http_request.state.db
+
+    content = await file.read()
+
+    try:
+        validate_pdf_upload(file, content)
+    except UnsupportedFileType as e:
+        raise HTTPException(
+            status_code=415, detail="Replacement NDA must be a PDF document"
+        ) from e
+    except InvalidUploadFile as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    try:
+        user_id = _get_user_id(http_request)
+
+        result = NdaService(db).replace_signed_document(
+            nda_id=nda_id,
+            filename=file.filename,
+            content=content,
+            content_type=file.content_type,
+            user_id=user_id,
+            vendor_id=vendor_id,
+            reason=reason,
+        )
+        nda = result.nda
+
+        return NdaSignedReplaceResponse(
+            nda_id=nda.nda_id,
+            vendor_id=nda.vendor_id,
+            status_code=_status_code(nda),
+            previous_status_code=result.previous_status_code,
+            signed_document_version=nda.signed_document_version,
+            previous_signed_document_version=result.previous_signed_document_version,
+            signed_at=nda.signed_at,
+            message="Signed NDA replaced successfully; pending internal review",
+            nda=_to_dto(nda),
+        )
+
+    except ValueError as e:
+        db.rollback()
+        _raise_for_value_error(e)
+
+    except HTTPException:
         db.rollback()
         raise
 

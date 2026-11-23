@@ -21,6 +21,9 @@ class InvoicePaymentTermDTO(BaseModel):
     invoice_due_date_printed: Optional[datetime.date] = None
     po_terms_text: Optional[str] = None
     po_term_days: Optional[int] = None
+    # The invoice's persisted PO link (invoice.po_id) - set on the single-invoice summary.
+    po_id: Optional[int] = None
+    po_number: Optional[str] = None
     vendor_master_term_id: Optional[int] = None
     vendor_master_term_days: Optional[int] = None
     agreement_id: Optional[int] = None

@@ -94,6 +94,11 @@ class VendorNda(Base):
     # S3 object keys only - never a URL, never the PDF bytes.
     document_key: Mapped[Optional[str]] = mapped_column(String(500))
     signed_document_key: Mapped[Optional[str]] = mapped_column(String(500))
+    # Revision of the signed document currently behind signed_document_key
+    # (NULL until one is uploaded). Each re-upload/replacement increments it and
+    # is stored under its own key, so earlier signed documents are never
+    # overwritten; their keys are kept in ap.audit_log (old_values).
+    signed_document_version: Mapped[Optional[int]] = mapped_column(Integer)
     # Latest editable NDA text. This is the INTERNAL working copy the user
     # edits before the NDA is sent - it is deliberately NOT the vendor-signed
     # document, which lives in S3 behind signed_document_key and is never

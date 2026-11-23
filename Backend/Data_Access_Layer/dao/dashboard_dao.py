@@ -10,6 +10,7 @@ from typing import Iterable, List, Optional
 
 from sqlalchemy import and_, case, func, literal, or_
 
+from Backend.Data_Access_Layer.dao.invoice_approval_dao import actionable_assignment_conditions
 from Backend.Data_Access_Layer.models.approval import (
     InvoiceApproval,
     InvoiceApprovalStep,
@@ -139,12 +140,7 @@ class DashboardDAO:
             .select_from(InvoiceApprovalStepApprover)
             .join(InvoiceApprovalStep, InvoiceApprovalStep.id == InvoiceApprovalStepApprover.approval_step_id)
             .join(InvoiceApproval, InvoiceApproval.invoice_approval_id == InvoiceApprovalStep.invoice_approval_id)
-            .filter(
-                InvoiceApprovalStepApprover.user_uuid == user_uuid,
-                InvoiceApprovalStepApprover.status == "PENDING",
-                InvoiceApprovalStep.status == "PENDING",
-                InvoiceApproval.status == "IN_PROGRESS",
-            )
+            .filter(*actionable_assignment_conditions(user_uuid))
             .scalar()
             or 0
         )

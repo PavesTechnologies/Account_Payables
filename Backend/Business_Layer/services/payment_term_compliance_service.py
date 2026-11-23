@@ -523,7 +523,10 @@ class PaymentTermComplianceService:
         if invoice is None:
             raise ValueError(f"Invoice {invoice_id} not found")
         record = self.dao.get_record(invoice_id)
-        return self.to_dict(record, invoice)
+        data = self.to_dict(record, invoice)
+        po = self.dao.get_purchase_order(invoice.po_id)
+        data.update(po_id=invoice.po_id, po_number=po.po_number if po is not None else None)
+        return data
 
     def to_dict(self, record: Optional[InvoicePaymentTerm], invoice) -> Dict[str, Any]:
         status_code = invoice.status.status_code if getattr(invoice, "status", None) else None

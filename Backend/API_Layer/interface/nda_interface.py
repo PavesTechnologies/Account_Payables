@@ -69,6 +69,9 @@ class VendorNdaDTO(BaseModel):
     content_version: int = 1
     content_updated_at: Optional[datetime.datetime] = None
     content_updated_by: Optional[str] = None
+    # Revision of the signed document behind signed_document_key; increments
+    # on every re-upload/replacement. None until a signed document exists.
+    signed_document_version: Optional[int] = None
 
 
 class NdaGenerateResponse(BaseModel):
@@ -109,6 +112,24 @@ class NdaSignedUploadResponse(BaseModel):
     status_code: Optional[str]
     # S3 object key only - fetch a short-lived URL via /{nda_id}/document?signed=true
     signed_document_key: Optional[str]
+    signed_at: Optional[datetime.datetime]
+    message: str
+    nda: VendorNdaDTO
+
+
+class NdaSignedReplaceResponse(BaseModel):
+    """Response of PUT /apm/nda/{nda_id}/signed-document.
+
+    The previous document's storage key is deliberately not returned - it is
+    preserved server-side and recorded in the audit trail only.
+    """
+
+    nda_id: int
+    vendor_id: int
+    status_code: Optional[str]
+    previous_status_code: Optional[str]
+    signed_document_version: int
+    previous_signed_document_version: int
     signed_at: Optional[datetime.datetime]
     message: str
     nda: VendorNdaDTO

@@ -188,13 +188,17 @@ class RoleDashboardService:
                              for m in self._month_starts(TREND_MONTHS))
         this_month = {"approved": 0, "rejected": 0, "sent_back": 0}
         turnaround = []
-        for decided_at, approver_status, step_status, started_at, *_ in decisions:
+        counted = set()  # one invoice counts once per kind and period, however many levels I decided
+        for decided_at, approver_status, step_status, started_at, invoice_id, *_ in decisions:
             kind = "approved" if approver_status == "APPROVED" else "sent_back" if step_status == "CANCELLED" else "rejected"
-            slot = months.get(decided_at.strftime("%Y-%m"))
-            if slot:
+            period = decided_at.strftime("%Y-%m")
+            slot = months.get(period)
+            if slot and (period, kind, invoice_id) not in counted:
                 slot[kind] += 1
-            if _date(decided_at) >= month_start:
+            if _date(decided_at) >= month_start and ("this_month", kind, invoice_id) not in counted:
                 this_month[kind] += 1
+                counted.add(("this_month", kind, invoice_id))
+            counted.add((period, kind, invoice_id))
             if started_at and _date(decided_at) >= self.today - datetime.timedelta(days=90):
                 turnaround.append(_days_between(started_at, decided_at))
         decided_count = sum(this_month.values())
@@ -213,10 +217,13 @@ class RoleDashboardService:
         return {
             "as_of": self.today, "base_currency": BASE_CURRENCY,
             "kpis": [
-                _kpi("awaiting", "Awaiting my approval", len(items), "count",
-                     (f"{len(conflicts)} more you prepared - another approver decides" if conflicts else
-                      "Oldest first in my queue" if items else "Nothing waiting"),
-                     "indigo" if items else "gray", "/accounts-payable/invoices?queue=approval"),
+                # Same scope as GET /invoice-details/invoice?queue=approval and the summary's
+                # "Invoices Awaiting My Approval": every current assignment, incl. ones I prepared
+                # (I can still reject / send those back - segregation of duties only blocks approve).
+                _kpi("awaiting", "Awaiting my approval", len(items) + len(conflicts), "count",
+                     (f"{len(conflicts)} you prepared - reject or send back only, another approver approves"
+                      if conflicts else "Oldest first in my queue" if items else "Nothing waiting"),
+                     "indigo" if items or conflicts else "gray", "/accounts-payable/invoices?queue=approval"),
                 _kpi("queue_value", "Value awaiting decision", queue_value, "money", _n(len(base_items), "invoice"), "blue"),
                 _kpi("oldest", "Oldest waiting", round(oldest, 1) if items else None, "days",
                      "Since it reached my level", "rose" if oldest > 3 else "amber" if oldest > 1 else "gray"),
@@ -230,6 +237,7 @@ class RoleDashboardService:
             ],
             "queue": items[:25],
             "queue_count": len(items),
+            "assigned_count": len(items) + len(conflicts),
             "sod_blocked": conflicts[:25],
             "sod_blocked_count": len(conflicts),
             "waiting_aging": aging,

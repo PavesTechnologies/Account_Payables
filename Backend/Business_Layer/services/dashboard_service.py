@@ -38,6 +38,7 @@ from decimal import Decimal
 from typing import Optional
 
 from Backend.API_Layer.middleware.permission_base_access import has_permissions
+from Backend.Business_Layer.services.approval_access_service import is_approver_scoped
 from Backend.Business_Layer.services.approver_resolver_service import ApproverResolverService
 from Backend.Data_Access_Layer.dao.dashboard_dao import DashboardDAO
 
@@ -174,6 +175,10 @@ class DashboardService:
     @staticmethod
     def capabilities(user: dict) -> set:
         granted = {section for section, perms in SECTION_PERMISSIONS.items() if has_permissions(user, perms)}
+        if is_approver_scoped(user):
+            # An Approver-only user's invoice workload is "awaiting my approval" (approvals section);
+            # org-wide invoice status KPIs / trends / activity would mix in other approvers' invoices.
+            granted.discard("invoices")
         roles = user.get("roles", []) if user else []
         roles = [roles] if isinstance(roles, str) else roles
         normalized_roles = {r.strip().lower() for r in roles if isinstance(r, str)}

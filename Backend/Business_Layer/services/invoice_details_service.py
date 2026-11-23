@@ -30,6 +30,7 @@ class InvoiceDetailsService:
             vendor_details = self.vendor_dao.get_vendor_by_id(result.vendor_id) if result.vendor_id else None
             vendor_name = vendor_details.vendor_name if vendor_details else None
             tds = self.tds_dao.get_invoice_tds_by_invoice_id(result.invoice_id)
+            po_number = self.invoice_details_dao.get_po_numbers_by_ids([result.po_id]).get(result.po_id)
             return InvoiceDetailsResponse(
                 invoice_id=result.invoice_id,
                 invoice_number=result.invoice_number,
@@ -46,6 +47,7 @@ class InvoiceDetailsService:
                 net_amount=result.net_amount,
                 amount_paid=result.amount_paid,
                 po_id=result.po_id,
+                po_number=po_number,
                 payment_term_id=result.payment_term_id,
                 department_id=result.department_id,
                 purchase_category_id=result.purchase_category_id,
@@ -56,20 +58,30 @@ class InvoiceDetailsService:
             )
         except Exception as e:
             raise Exception(f"Error retrieving invoice details: {str(e)}")
-    def get_all_invoice_details(self):
+    def get_all_invoice_details(self, invoice_ids=None):
+        """Every invoice, or only ``invoice_ids`` in that order (approval queue / approver scope)."""
         try:
-            results = self.invoice_details_dao.get_all_invoice_details()
+            if invoice_ids is None:
+                results = self.invoice_details_dao.get_all_invoice_details()
+            else:
+                order = {invoice_id: i for i, invoice_id in enumerate(invoice_ids)}
+                results = sorted(self.invoice_details_dao.get_all_invoice_details(list(order)),
+                                 key=lambda r: order.get(r.invoice_id, len(order)))
             # One bulk query for every invoice_tds row on the page, instead of one
             # query per invoice - see TdsDAO.get_invoice_tds_by_invoice_ids.
             tds_by_invoice_id = self.tds_dao.get_invoice_tds_by_invoice_ids(
                 [result.invoice_id for result in results]
             )
             notes = applied_notes_totals(self.db, [result.invoice_id for result in results])
+            # Bulk lookups for status code and vendor name: per-row lookups made ~5
+            # queries per invoice (vendor loaded with addresses/tax/banks).
+            status_codes = self.invoice_details_dao.get_status_codes_by_ids(r.status_id for r in results)
+            vendor_names = self.invoice_details_dao.get_vendor_names_by_ids(r.vendor_id for r in results)
+            po_numbers = self.invoice_details_dao.get_po_numbers_by_ids(r.po_id for r in results)
             invoice_details_list = []
             for result in results:
-                status_code = self.invoice_details_dao.get_status_master_by_id(result.status_id) if result.status_id else None
-                vendor_details = self.vendor_dao.get_vendor_by_id(result.vendor_id) if result.vendor_id else None
-                vendor_name = vendor_details.vendor_name if vendor_details else None
+                status_code = status_codes.get(result.status_id)
+                vendor_name = vendor_names.get(result.vendor_id)
                 tds = tds_by_invoice_id.get(result.invoice_id)
                 invoice_details_list.append(
                     InvoiceDetailsResponse(
@@ -88,6 +100,7 @@ class InvoiceDetailsService:
                         net_amount=result.net_amount,
                         amount_paid=result.amount_paid,
                         po_id=result.po_id,
+                        po_number=po_numbers.get(result.po_id),
                         payment_term_id=result.payment_term_id,
                         department_id=result.department_id,
                         purchase_category_id=result.purchase_category_id,

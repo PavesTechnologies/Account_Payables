@@ -1,6 +1,7 @@
 # Backend/Data_Access_Layer/dao/invoice_approval_dao.py
 from typing import List, Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 
 from Backend.Data_Access_Layer.models.approval import (
@@ -16,6 +17,26 @@ INVOICE_STATUS_MODULE = "INVOICE"
 _STEP_DETAIL_OPTIONS = (
     selectinload(InvoiceApproval.steps).selectinload(InvoiceApprovalStep.approvers),
 )
+
+# The authoritative "current approval assignment": the user is a still-PENDING approver on the
+# PENDING (current) step of the invoice's IN_PROGRESS approval - exactly what
+# InvoiceApprovalService._require_assigned_approver checks before approve / reject / send back.
+# Earlier steps are APPROVED/SKIPPED/CANCELLED, later steps WAITING, finished approvals
+# APPROVED/REJECTED/CANCELLED, and decided or skipped approver rows are not PENDING - so history
+# and other approvers never match. Every per-user approval count and list must use this.
+ACTIVE_APPROVER_STATUS = "PENDING"
+ACTIVE_STEP_STATUS = "PENDING"
+ACTIVE_APPROVAL_STATUS = "IN_PROGRESS"
+
+
+def actionable_assignment_conditions(user_uuid) -> tuple:
+    """Filter clauses for a query joining step_approver -> step -> approval."""
+    return (
+        InvoiceApprovalStepApprover.user_uuid == user_uuid,
+        InvoiceApprovalStepApprover.status == ACTIVE_APPROVER_STATUS,
+        InvoiceApprovalStep.status == ACTIVE_STEP_STATUS,
+        InvoiceApproval.status == ACTIVE_APPROVAL_STATUS,
+    )
 
 
 class InvoiceApprovalDAO:
@@ -104,6 +125,53 @@ class InvoiceApprovalDAO:
             .filter(InvoiceApprovalStepApprover.approval_step_id == approval_step_id)
             .all()
         )
+
+    # ---- per-approver scoping ----------------------------------------------
+
+    def actionable_invoice_ids(self, user_uuid) -> List[int]:
+        """Invoices currently assigned to this approver, each once, oldest step first."""
+        if user_uuid is None:
+            return []
+        rows = (
+            self.db.query(InvoiceApproval.invoice_id, func.min(InvoiceApprovalStep.started_at))
+            .select_from(InvoiceApprovalStepApprover)
+            .join(InvoiceApprovalStep, InvoiceApprovalStep.id == InvoiceApprovalStepApprover.approval_step_id)
+            .join(InvoiceApproval, InvoiceApproval.invoice_approval_id == InvoiceApprovalStep.invoice_approval_id)
+            .filter(*actionable_assignment_conditions(user_uuid))
+            .group_by(InvoiceApproval.invoice_id)
+            .order_by(func.min(InvoiceApprovalStep.started_at).asc().nullslast(), InvoiceApproval.invoice_id.asc())
+            .all()
+        )
+        return [r[0] for r in rows]
+
+    def is_approver_of_invoice(self, invoice_id: int, user_uuid) -> bool:
+        """Whether this user is or was an approver on any approval of the invoice (current task or
+        history) - what an Approver may read; acting still requires the current assignment."""
+        if user_uuid is None:
+            return False
+        return (
+            self.db.query(InvoiceApprovalStepApprover.id)
+            .join(InvoiceApprovalStep, InvoiceApprovalStep.id == InvoiceApprovalStepApprover.approval_step_id)
+            .join(InvoiceApproval, InvoiceApproval.invoice_approval_id == InvoiceApprovalStep.invoice_approval_id)
+            .filter(InvoiceApproval.invoice_id == invoice_id, InvoiceApprovalStepApprover.user_uuid == user_uuid)
+            .first()
+            is not None
+        )
+
+    def invoice_ids_for_approver(self, user_uuid) -> List[int]:
+        """Every invoice this user is or was an approver on (current + history), each once."""
+        if user_uuid is None:
+            return []
+        rows = (
+            self.db.query(InvoiceApproval.invoice_id)
+            .select_from(InvoiceApprovalStepApprover)
+            .join(InvoiceApprovalStep, InvoiceApprovalStep.id == InvoiceApprovalStepApprover.approval_step_id)
+            .join(InvoiceApproval, InvoiceApproval.invoice_approval_id == InvoiceApprovalStep.invoice_approval_id)
+            .filter(InvoiceApprovalStepApprover.user_uuid == user_uuid)
+            .distinct()
+            .all()
+        )
+        return [r[0] for r in rows]
 
     def get_step_approver(
         self, approval_step_id: int, user_uuid

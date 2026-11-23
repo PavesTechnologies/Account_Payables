@@ -7,6 +7,7 @@ from typing import List, Optional, Sequence
 
 from sqlalchemy import func
 
+from Backend.Data_Access_Layer.dao.invoice_approval_dao import actionable_assignment_conditions
 from Backend.Data_Access_Layer.models.approval import (
     InvoiceApproval,
     InvoiceApprovalStep,
@@ -43,12 +44,7 @@ class RoleDashboardDAO:
             .join(Vendor, Vendor.vendor_id == Invoice.vendor_id)
             .outerjoin(Department, Department.id == Invoice.department_id)
             .outerjoin(Currency, Currency.currency_id == Invoice.currency_id)
-            .filter(
-                InvoiceApprovalStepApprover.user_uuid == user_uuid,
-                InvoiceApprovalStepApprover.status == "PENDING",
-                InvoiceApprovalStep.status == "PENDING",
-                InvoiceApproval.status == "IN_PROGRESS",
-            )
+            .filter(*actionable_assignment_conditions(user_uuid))
             .order_by(InvoiceApprovalStep.started_at.asc().nullslast())
             .all()
         )

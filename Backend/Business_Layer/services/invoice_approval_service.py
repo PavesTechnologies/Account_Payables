@@ -29,6 +29,7 @@ from Backend.Data_Access_Layer.models.approval import (
 )
 from Backend.Data_Access_Layer.models.audit import AuditLog
 from Backend.Business_Layer.services.approval_policy_service import ApprovalPolicyService
+from Backend.Business_Layer.services.approval_access_service import ApprovalAccessDenied
 from Backend.Business_Layer.services.approver_resolver_service import ApproverResolverService
 from Backend.Business_Layer.services.tds_determination_service import require_tds_ready_for_approval
 from Backend.Business_Layer.services.notification_events import APNotificationEvents
@@ -393,15 +394,17 @@ class InvoiceApprovalService:
     def _require_assigned_approver(self, step: InvoiceApprovalStep, user_id) -> InvoiceApprovalStepApprover:
         user_uuid = self.resolver.resolve_user_uuid(user_id)
         if user_uuid is None:
-            raise ValueError("Could not resolve the current user's identity for approval purposes")
+            raise ApprovalAccessDenied("Could not resolve the current user's identity for approval purposes")
 
         step_approver = self.approval_dao.get_step_approver(step.id, user_uuid)
         if step_approver is None:
-            raise ValueError("You are not an assigned approver for the current approval step")
-        if step_approver.status != "PENDING":
+            raise ApprovalAccessDenied("You are not an assigned approver for the current approval step")
+        if step_approver.status in ("APPROVED", "REJECTED"):
             raise ValueError(f"Your decision on this step has already been recorded ({step_approver.status})")
+        if step_approver.status != "PENDING":  # e.g. SKIPPED: the task was withdrawn / taken by another approver
+            raise ApprovalAccessDenied("This approval step is no longer assigned to you")
         if not self.resolver.is_eligible_now(user_uuid, step.approver_type, step.role_code, step.department_id):
-            raise ValueError("You are no longer an active/eligible approver for this step")
+            raise ApprovalAccessDenied("You are no longer an active/eligible approver for this step")
         return step_approver
 
     def _is_step_complete(self, step: InvoiceApprovalStep) -> bool:

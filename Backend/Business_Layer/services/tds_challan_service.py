@@ -104,10 +104,14 @@ class TdsChallanService:
             return Decimal("1")
 
     def _due_days(self):
-        try:
-            return configured_deposit_days(self.db)
-        except Exception:
-            return 7, 30
+        # Read once per service instance (i.e. per request): _row_view calls this for
+        # every row, and an uncached read cost two DB round trips per invoice.
+        if getattr(self, "_due_days_cache", None) is None:
+            try:
+                self._due_days_cache = configured_deposit_days(self.db)
+            except Exception:
+                self._due_days_cache = (7, 30)
+        return self._due_days_cache
 
     def _row_view(self, row) -> Dict[str, Any]:
         invoice, vendor_name, _status, tds, nature, _rule, tracking = row

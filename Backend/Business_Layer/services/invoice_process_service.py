@@ -57,6 +57,7 @@ from Backend.API_Layer.interface.invoice_process_interface import (
     UploadPageSummary,
 )
 from Backend.Business_Layer.utils.vendor_matcher import match_vendor
+from Backend.Business_Layer.services.invoice_po_link_service import InvoicePOLinkService, extracted_po_number
 from Backend.Business_Layer.services.payment_term_compliance_service import PaymentTermComplianceService
 from Backend.Business_Layer.services.notification_events import APNotificationEvents
 from Backend.Data_Access_Layer.dao.inbound_document_dao import InboundDocumentDAO
@@ -624,6 +625,7 @@ def apply_ocr_review(
         # only counts when it was actually entered/changed - invoice.due_date already holds the
         # computed effective due date, and echoing it back must not become the "printed" date.
         stated_terms = {}
+        po_before = vendor_before = None
         if inbound_document.invoice_id is None:
             invoice = _create_invoice_from_review(inbound_document, review, invoice_dao, user_id)
             stated_terms = _stated_terms_from_review(review, None, None, db)
@@ -658,6 +660,8 @@ def apply_ocr_review(
             stated_terms = _stated_terms_from_review(
                 review, getattr(invoice, "due_date", None), getattr(invoice, "payment_term_id", None), db
             )
+            po_before = getattr(invoice, "po_id", None)
+            vendor_before = getattr(invoice, "vendor_id", None)
             _apply_review_updates(invoice, review, invoice_dao, user_id)
             for issue in invoice_dao.get_open_invoice_issues(invoice.invoice_id):
                 issue.resolved_by = user_id
@@ -670,6 +674,17 @@ def apply_ocr_review(
                     changed_by=str(user_id) if user_id is not None else None,
                     new_values={"invoice_number": invoice.invoice_number},
                 )
+            )
+
+        # PO link: a PO chosen / kept by the reviewer must be an OPEN PO of the invoice's vendor;
+        # a PO invoice left unlinked is resolved from the document's own PO number (exact,
+        # unique match only). Checked only on change so an unchanged link is never re-judged.
+        po_linker = InvoicePOLinkService(db)
+        if invoice.po_id is not None and (invoice.po_id != po_before or invoice.vendor_id != vendor_before):
+            po_linker.validate_po_id(invoice, invoice.po_id)
+        elif invoice.po_id is None and (invoice.invoice_type or "").upper() == InvoiceType.PO.value:
+            po_linker.auto_link_from_reference(
+                invoice, extracted_po_number(inbound_document.raw_extracted_data), user_id
             )
 
         invoice.status_id = reviewed_status.status_id

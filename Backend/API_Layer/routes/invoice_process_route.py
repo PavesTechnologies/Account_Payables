@@ -47,15 +47,19 @@ from Backend.API_Layer.interface.invoice_process_interface import (
     ExtractedInvoice,
     FinalResponse,
     InvoiceOCRReviewRequest,
+    InvoicePOLinkRequest,
     ValidationResult,
     VendorMatch,
     UploadDocumentResponse,
 )
 from Backend.API_Layer.interface.matching_interface import MatchResult
+from Backend.API_Layer.interface.payment_terms_interface import InvoicePaymentTermDTO
 from Backend.API_Layer.interface.review_queue_interface import ReviewQueueResponse
 from Backend.API_Layer.utils.file_validation import validate_upload_file
 from Backend.API_Layer.utils.response_utils import success_response
 from Backend.Business_Layer.services.matching_service import MatchingService
+from Backend.Business_Layer.services.invoice_po_link_service import InvoicePOLinkService
+from Backend.Business_Layer.services.payment_term_compliance_service import PaymentTermComplianceService
 from Backend.Business_Layer.services.invoice_review_automation_service import auto_determine_tds
 from Backend.Business_Layer.utils.vendor_matcher import match_vendor as vendor_matcher
 from Backend.API_Layer.utils.s3_utils import upload_to_s3
@@ -317,6 +321,49 @@ def ocr_review(
         data={"invoice_id": invoice.invoice_id, "status_id": invoice.status_id,
               "tds_ready": tds_problem is None, "tds_message": tds_problem},
         message="Invoice review completed; moved to OCR_REVIEWED.",
+    )
+
+
+# ---------------------------------------------------------
+# 6b. Link an existing purchase order to an invoice
+# ---------------------------------------------------------
+@router.post(
+    "/{invoice_id}/purchase-order",
+    dependencies=[Depends(permission_based_access(_OCR_REVIEW_PERMISSIONS))],
+)
+def link_purchase_order(invoice_id: int, payload: InvoicePOLinkRequest, http_request: Request):
+    """Links an existing PO (by id) to an invoice that has not entered approval yet. The PO must
+    be OPEN and belong to the invoice's vendor. Department / category are re-derived from the
+    PO's requisition and payment terms are re-evaluated against the PO in the same transaction."""
+    try:
+        user_id = _get_user_id(http_request)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    db = http_request.state.db
+    try:
+        invoice, po, _record = InvoicePOLinkService(db).link(invoice_id, payload.po_id, user_id)
+        db.commit()
+        payment_terms = InvoicePaymentTermDTO(**PaymentTermComplianceService(db).get_summary(invoice_id))
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=404 if "not found" in str(e) else 422, detail=str(e))
+    except Exception:
+        db.rollback()
+        logger.exception("purchase-order link failed for invoice_id=%s", invoice_id)
+        raise HTTPException(status_code=500, detail="Linking the purchase order failed unexpectedly")
+
+    return success_response(
+        data={
+            "invoice_id": invoice.invoice_id,
+            "invoice_type": invoice.invoice_type,
+            "po_id": po.po_id,
+            "po_number": po.po_number,
+            "department_id": invoice.department_id,
+            "purchase_category_id": invoice.purchase_category_id,
+            "payment_terms": payment_terms,
+        },
+        message=f"Purchase order {po.po_number} linked to invoice {invoice.invoice_number}.",
     )
 
 

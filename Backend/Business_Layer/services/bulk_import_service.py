@@ -105,7 +105,6 @@ def _m(value) -> Optional[Decimal]:
 
 
 MAX_DOCUMENTS = 300
-RECEIPTS_ONLY = "RECEIPTS_ONLY"  # source_reference of a receipts-only payment import (no sheet)
 MAX_DOCUMENT_BYTES = 300 * 1024 * 1024
 
 
@@ -260,9 +259,12 @@ class BulkImportService:
         files = expand_documents(documents)
         if not files:
             raise ValueError("Add at least one receipt")
+        # No source_reference: (source, source_reference) is unique (SharePoint de-duplication), so a
+        # constant marker here made every receipts-only upload after the first fail with IntegrityError.
+        # Receipts-only rows are identified by data["receipts_only"].
         job = BulkImportJob(kind=KIND_PAYMENTS, source=SOURCE_MANUAL, status=JOB_VALIDATING,
                             file_name=f"Receipts only - {len(files)} file{'s' if len(files) != 1 else ''}",
-                            source_reference=RECEIPTS_ONLY, created_by=user_id,
+                            created_by=user_id,
                             created_by_name=(user_name or None) and user_name[:200])
         self.db.add(job)
         self.db.flush()

@@ -21,6 +21,10 @@ from Backend.API_Layer.interface.approval_interface import (
     StatusResponse,
 )
 from Backend.Business_Layer.services.invoice_approval_service import InvoiceApprovalService
+from Backend.Business_Layer.services.approval_access_service import (
+    ApprovalAccessDenied,
+    ApprovalAccessService,
+)
 
 router = APIRouter()
 
@@ -47,8 +51,10 @@ def _get_user_id(http_request: Request) -> str:
     return user_id
 
 
-def _status_code_for(message: str) -> int:
-    return 404 if _INVOICE_NOT_FOUND in message.lower() else 422
+def _status_code_for(message, error: Exception = None) -> int:
+    if isinstance(error, ApprovalAccessDenied):
+        return 403
+    return 404 if _INVOICE_NOT_FOUND in str(message).lower() else 422
 
 
 @router.post(
@@ -67,7 +73,7 @@ def send_invoice_for_approval(invoice_id: int, http_request: Request):
 
     except ValueError as e:
         db.rollback()
-        raise HTTPException(status_code=_status_code_for(str(e)), detail=str(e))
+        raise HTTPException(status_code=_status_code_for(str(e), e), detail=str(e))
 
     except Exception as e:
         db.rollback()
@@ -90,7 +96,7 @@ def approve_invoice(invoice_id: int, payload: InvoiceApprovalDecisionRequest, ht
 
     except ValueError as e:
         db.rollback()
-        raise HTTPException(status_code=_status_code_for(str(e)), detail=str(e))
+        raise HTTPException(status_code=_status_code_for(str(e), e), detail=str(e))
 
     except Exception as e:
         db.rollback()
@@ -113,7 +119,7 @@ def reject_invoice(invoice_id: int, payload: InvoiceRejectionRequest, http_reque
 
     except ValueError as e:
         db.rollback()
-        raise HTTPException(status_code=_status_code_for(str(e)), detail=str(e))
+        raise HTTPException(status_code=_status_code_for(str(e), e), detail=str(e))
 
     except Exception as e:
         db.rollback()
@@ -136,7 +142,7 @@ def send_invoice_back(invoice_id: int, payload: InvoiceSendBackRequest, http_req
 
     except ValueError as e:
         db.rollback()
-        raise HTTPException(status_code=_status_code_for(str(e)), detail=str(e))
+        raise HTTPException(status_code=_status_code_for(str(e), e), detail=str(e))
 
     except Exception as e:
         db.rollback()
@@ -152,10 +158,11 @@ def get_invoice_approval(invoice_id: int, http_request: Request):
     db = http_request.state.db
 
     try:
+        ApprovalAccessService(db).require_can_view_invoice(http_request.state.user, invoice_id)
         return InvoiceApprovalService(db).get_approval_detail(invoice_id)
 
     except ValueError as e:
-        raise HTTPException(status_code=_status_code_for(str(e)), detail=str(e))
+        raise HTTPException(status_code=_status_code_for(str(e), e), detail=str(e))
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -170,10 +177,11 @@ def get_invoice_approval_steps(invoice_id: int, http_request: Request):
     db = http_request.state.db
 
     try:
+        ApprovalAccessService(db).require_can_view_invoice(http_request.state.user, invoice_id)
         return InvoiceApprovalService(db).get_steps(invoice_id)
 
     except ValueError as e:
-        raise HTTPException(status_code=_status_code_for(str(e)), detail=str(e))
+        raise HTTPException(status_code=_status_code_for(str(e), e), detail=str(e))
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

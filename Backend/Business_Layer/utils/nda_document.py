@@ -201,18 +201,26 @@ def build_nda_object_key(
     version: Optional[str],
     signed: bool = False,
     year: Optional[int] = None,
+    revision: Optional[int] = None,
 ) -> str:
-    """ap/nda/{generated|signed}/{year}/{pr_number}/{vendor_code}/NDA-{pr}-{vendor}-v{version}.pdf"""
+    """ap/nda/{generated|signed}/{year}/{pr_number}/{vendor_code}/NDA-{pr}-{vendor}-v{version}[-r{revision}].pdf
+
+    ``revision`` distinguishes successive signed documents for the same NDA so
+    a replacement never overwrites the object it replaces. Revision 1 (or
+    None) keeps the original key exactly, so every key already stored on
+    ap.vendor_nda stays valid.
+    """
 
     safe_pr = _safe_segment(pr_number or "NO-PR")
     safe_vendor = _safe_segment(vendor_code or "NO-VENDOR")
     safe_version = _safe_segment(version or "1")
     folder = "signed" if signed else "generated"
     effective_year = year or datetime.date.today().year
+    revision_suffix = f"-r{int(revision)}" if revision is not None and int(revision) > 1 else ""
 
     return (
         f"ap/nda/{folder}/{effective_year}/{safe_pr}/{safe_vendor}/"
-        f"NDA-{safe_pr}-{safe_vendor}-v{safe_version}.pdf"
+        f"NDA-{safe_pr}-{safe_vendor}-v{safe_version}{revision_suffix}.pdf"
     )
 
 

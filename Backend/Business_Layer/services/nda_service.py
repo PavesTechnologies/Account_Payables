@@ -27,6 +27,14 @@ saves over it through ``update_content``; and ``send_nda`` builds the document
 the vendor actually receives FROM IT, so a saved edit can never be silently
 dropped in favour of the original generated PDF. It is never the
 vendor-signed document - that stays in S3 behind ``signed_document_key``.
+
+SIGNED DOCUMENT REVISIONS
+-------------------------
+Every signed upload (first upload, re-upload, or ``replace_signed_document``)
+is stored under its own revision key and recorded in
+``signed_document_version``; a previous signed document is never overwritten
+or deleted, and its key is kept in the audit row. A replacement always puts
+the NDA back to SIGNED for review - it is never auto-COMPLETED.
 """
 from __future__ import annotations
 
@@ -108,6 +116,27 @@ _SIGNED_UPLOAD_REJECTION_REASONS = {
     STATUS_EXPIRED: "This NDA has expired and cannot accept a signed document",
 }
 
+# States in which an already-uploaded signed document may be REPLACED.
+#
+# COMPLETED is the case this exists for: a new procurement needs a different
+# signed NDA on a vendor whose NDA is already completed. The replacement has
+# not been reviewed, so - exactly like any other newly received signed
+# document - the NDA goes back to SIGNED ("received, pending internal review")
+# and only an explicit PATCH /status moves it to COMPLETED again. SIGNED and
+# REJECTED already accept a new signed document through the upload route;
+# they are accepted here too so the replace route works on any NDA that has a
+# signed document. EXPIRED keeps following the "generate a new NDA" route.
+SIGNED_REPLACE_ALLOWED_FROM = {STATUS_SIGNED, STATUS_COMPLETED, STATUS_REJECTED}
+
+_SIGNED_REPLACE_REJECTION_REASONS = {
+    STATUS_NOT_REQUIRED: "An NDA is not required for this vendor engagement",
+    STATUS_PENDING: "The NDA has not been sent to the vendor yet",
+    STATUS_SENT: "This NDA has no signed document to replace yet; upload the signed document instead",
+    STATUS_EXPIRED: "This NDA has expired; generate a new NDA instead of replacing its document",
+}
+
+MAX_REPLACEMENT_REASON_CHARS = 500
+
 # Existing-NDA lookup outcomes
 LOOKUP_VALID = "VALID"
 LOOKUP_NOT_FOUND = "NOT_FOUND"
@@ -131,6 +160,7 @@ ACTION_SENT = "NDA_SENT"
 ACTION_SEND_FAILED = "NDA_SEND_FAILED"
 ACTION_SIGNED = "NDA_SIGNED"
 ACTION_SIGNED_UPLOADED = "NDA_SIGNED_DOCUMENT_UPLOADED"
+ACTION_SIGNED_REPLACED = "NDA_SIGNED_DOCUMENT_REPLACED"
 ACTION_COMPLETED = "NDA_COMPLETED"
 ACTION_REJECTED = "NDA_REJECTED"
 ACTION_EXPIRED = "NDA_EXPIRED"
@@ -185,6 +215,13 @@ class NdaGenerationResult:
     nda: VendorNda
     reused: bool
     required: bool
+
+
+@dataclass
+class NdaReplacementResult:
+    nda: VendorNda
+    previous_status_code: Optional[str]
+    previous_signed_document_version: int
 
 
 class NdaService:
@@ -681,7 +718,7 @@ class NdaService:
         explicitly moves the NDA to COMPLETED.
         """
 
-        nda = self._require_nda(nda_id)
+        nda = self._require_nda_for_update(nda_id)
         current_status = self._status_code(nda)
 
         if current_status not in SIGNED_UPLOAD_ALLOWED_FROM:
@@ -695,6 +732,188 @@ class NdaService:
         if not content:
             raise ValueError("Signed NDA document is empty")
 
+        previous_key = nda.signed_document_key
+        previous_version = self._signed_document_version(nda)
+
+        # A re-upload (while SIGNED, or a corrected copy after REJECTED) gets
+        # its own revision key, so the document it supersedes is kept.
+        stored_key, revision = self._store_signed_document(nda, filename, content, content_type)
+
+        try:
+            nda.signed_document_key = stored_key
+            nda.signed_document_version = revision
+            nda.signed_at = _utcnow()
+            nda.updated_by = user_id
+
+            if current_status != STATUS_SIGNED:
+                self._transition(nda, STATUS_SIGNED)
+
+            self._record_history(
+                nda.nda_id, ACTION_SIGNED_UPLOADED, user_id,
+                {
+                    "signed_document_key": stored_key, "from": current_status,
+                    "uploaded_by": user_id, "signed_document_version": revision,
+                    "previous_signed_document_key": previous_key,
+                    "previous_signed_document_version": previous_version or None,
+                },
+            )
+            self._record_history(
+                nda.nda_id, ACTION_SIGNED, user_id, {"from": current_status, "to": STATUS_SIGNED}
+            )
+            APNotificationEvents(self.db).nda_signed(nda, user_id)
+
+            self.db.commit()
+        except Exception:
+            self._discard_unreferenced_upload(stored_key, previous_key)
+            raise
+
+        self.db.refresh(nda)
+        return nda
+
+    def replace_signed_document(
+        self,
+        nda_id: int,
+        filename: str,
+        content: bytes,
+        content_type: Optional[str],
+        user_id: str,
+        vendor_id: Optional[int] = None,
+        reason: Optional[str] = None,
+    ) -> NdaReplacementResult:
+        """Replace the signed document of an NDA that already has one.
+
+        * The new document is stored under a NEW revision key BEFORE anything
+          in the database changes; the previous object is never deleted or
+          overwritten, and its key/version/timestamps are kept in the audit
+          row's old_values.
+        * The NDA moves to SIGNED (pending internal review) - a replacement is
+          never treated as already reviewed. A COMPLETED NDA therefore loses
+          its completion and validity window until a reviewer completes it
+          again via PATCH /status, which recomputes both. RFQ eligibility and
+          every NDA status view follow automatically, since they all read
+          ap.vendor_nda.
+        * If the database update fails after the upload, the new object is
+          removed so no orphan is left; the old reference is untouched.
+
+        ``vendor_id``, when supplied, must own the NDA - it guards against a
+        client replacing a document on the wrong vendor's NDA.
+        """
+
+        nda = self._require_nda_for_update(nda_id)
+
+        if vendor_id is not None and nda.vendor_id != vendor_id:
+            raise ValueError("NDA not found for this vendor")
+
+        current_status = self._status_code(nda)
+        if current_status not in SIGNED_REPLACE_ALLOWED_FROM:
+            raise ValueError(
+                _SIGNED_REPLACE_REJECTION_REASONS.get(
+                    current_status,
+                    f"The signed NDA cannot be replaced while the NDA is {current_status}",
+                )
+            )
+
+        if not nda.signed_document_key:
+            raise ValueError(
+                "This NDA has no signed document to replace; upload the signed document instead"
+            )
+
+        if not content:
+            raise ValueError("Replacement NDA document is empty")
+
+        clean_reason = (reason or "").strip() or None
+        if clean_reason is not None and len(clean_reason) > MAX_REPLACEMENT_REASON_CHARS:
+            raise ValueError(
+                f"Replacement reason exceeds the maximum allowed length of "
+                f"{MAX_REPLACEMENT_REASON_CHARS} characters"
+            )
+
+        previous_key = nda.signed_document_key
+        previous_version = self._signed_document_version(nda)
+        previous_values = {
+            "status": current_status,
+            "signed_document_key": previous_key,
+            "signed_document_version": previous_version,
+            "signed_at": nda.signed_at.isoformat() if nda.signed_at else None,
+            "completed_at": nda.completed_at.isoformat() if nda.completed_at else None,
+            "valid_from": nda.valid_from.isoformat() if nda.valid_from else None,
+            "valid_until": nda.valid_until.isoformat() if nda.valid_until else None,
+        }
+
+        stored_key, revision = self._store_signed_document(nda, filename, content, content_type)
+
+        try:
+            now = _utcnow()
+            nda.signed_document_key = stored_key
+            nda.signed_document_version = revision
+            nda.signed_at = now
+            nda.updated_by = user_id
+
+            if current_status != STATUS_SIGNED:
+                # Deliberately not _transition: NDA_TRANSITIONS gates the
+                # manual PATCH /status, where COMPLETED -> SIGNED stays
+                # forbidden. Here the move is the documented consequence of a
+                # new, unreviewed signed document.
+                self._apply_status(nda, STATUS_SIGNED)
+
+            if current_status == STATUS_COMPLETED:
+                # Re-set by update_status(COMPLETED) once the replacement is
+                # reviewed; the previous values are in old_values below.
+                nda.completed_at = None
+                nda.valid_from = None
+                nda.valid_until = None
+
+            self._record_history(
+                nda.nda_id, ACTION_SIGNED_REPLACED, user_id,
+                {
+                    "vendor_id": nda.vendor_id,
+                    "from": current_status,
+                    "to": STATUS_SIGNED,
+                    "signed_document_key": stored_key,
+                    "signed_document_version": revision,
+                    "previous_signed_document_key": previous_key,
+                    "previous_signed_document_version": previous_version,
+                    "replaced_by": user_id,
+                    "replaced_at": now.isoformat(),
+                    "reason": clean_reason,
+                },
+                old_values=previous_values,
+            )
+            if current_status != STATUS_SIGNED:
+                self._record_history(
+                    nda.nda_id, ACTION_SIGNED, user_id,
+                    {"from": current_status, "to": STATUS_SIGNED, "reason": "SIGNED_DOCUMENT_REPLACED"},
+                )
+            APNotificationEvents(self.db).nda_signed(nda, user_id)
+
+            self.db.commit()
+        except Exception:
+            self._discard_unreferenced_upload(stored_key, previous_key)
+            raise
+
+        self.db.refresh(nda)
+        return NdaReplacementResult(
+            nda=nda,
+            previous_status_code=current_status,
+            previous_signed_document_version=previous_version,
+        )
+
+    def _store_signed_document(
+        self,
+        nda: VendorNda,
+        filename: str,
+        content: bytes,
+        content_type: Optional[str],
+    ) -> tuple[str, int]:
+        """Upload a signed document under the NDA's next revision key.
+        -> (stored_key, revision)
+
+        Nothing in the database is changed here. The caller holds the NDA row
+        lock, so the revision - and therefore the key - is unique per NDA.
+        """
+
+        revision = self._signed_document_version(nda) + 1
+
         vendor = self.nda_dao.get_vendor_by_id(nda.vendor_id)
         pr = self.nda_dao.get_pr_by_id(nda.pr_id) if nda.pr_id is not None else None
 
@@ -703,6 +922,7 @@ class NdaService:
             vendor_code=getattr(vendor, "vendor_code", None),
             version=nda.template_version,
             signed=True,
+            revision=revision,
         )
 
         # Lazy: s3_utils imports boto3 and reads AWS_* at module scope.
@@ -714,27 +934,33 @@ class NdaService:
             content_type=content_type or "application/pdf",
             key=object_key,
         )
-        stored_key = upload_result.get("filepath", object_key)
+        return upload_result.get("filepath", object_key), revision
 
-        nda.signed_document_key = stored_key
-        nda.signed_at = _utcnow()
-        nda.updated_by = user_id
+    @staticmethod
+    def _signed_document_version(nda: VendorNda) -> int:
+        """Revision of the current signed document; 0 when there is none.
+        Rows that predate signed_document_version count as revision 1."""
 
-        if current_status != STATUS_SIGNED:
-            self._transition(nda, STATUS_SIGNED)
+        if nda.signed_document_version:
+            return int(nda.signed_document_version)
+        return 1 if nda.signed_document_key else 0
 
-        self._record_history(
-            nda.nda_id, ACTION_SIGNED_UPLOADED, user_id,
-            {"signed_document_key": stored_key, "from": current_status, "uploaded_by": user_id},
-        )
-        self._record_history(
-            nda.nda_id, ACTION_SIGNED, user_id, {"from": current_status, "to": STATUS_SIGNED}
-        )
-        APNotificationEvents(self.db).nda_signed(nda, user_id)
+    def _discard_unreferenced_upload(self, stored_key: str, previous_key: Optional[str]) -> None:
+        """Roll back and remove an object uploaded for a database update that
+        failed. Best-effort: a cleanup failure is logged, never raised over
+        the original error. The previous document is never touched."""
 
-        self.db.commit()
-        self.db.refresh(nda)
-        return nda
+        self.db.rollback()
+
+        if not stored_key or stored_key == previous_key:
+            return
+
+        try:
+            from Backend.API_Layer.utils.s3_utils import delete_from_s3
+
+            delete_from_s3(stored_key)
+        except Exception:
+            logger.warning("Could not remove orphaned NDA object %s", stored_key, exc_info=True)
 
     # =========================================================
     # Lifecycle
@@ -905,6 +1131,12 @@ class NdaService:
             raise ValueError("NDA not found")
         return nda
 
+    def _require_nda_for_update(self, nda_id: int) -> VendorNda:
+        nda = self.nda_dao.get_nda_by_id_for_update(nda_id)
+        if nda is None:
+            raise ValueError("NDA not found")
+        return nda
+
     def _require_status(self, status_code: str):
         status = self.nda_dao.get_status_by_module_code(NDA_STATUS_MODULE, status_code)
         if status is None:
@@ -923,6 +1155,9 @@ class NdaService:
         if target_code not in allowed:
             raise ValueError(f"NDA cannot move from {current_code} to {target_code}")
 
+        self._apply_status(nda, target_code)
+
+    def _apply_status(self, nda: VendorNda, target_code: str) -> None:
         target_status = self._require_status(target_code)
         nda.nda_status_id = target_status.status_id
         nda.status = target_status
@@ -971,11 +1206,12 @@ class NdaService:
         action: str,
         user_id: Optional[str],
         metadata: Optional[dict] = None,
+        old_values: Optional[dict] = None,
     ) -> None:
         """Audit row on the NDA's own timeline (table_name='vendor_nda',
         record_id=nda_id), matching the existing _record_pr_history idiom."""
 
-        self._write_audit(NDA_HISTORY_TABLE, nda_id, action, user_id, metadata)
+        self._write_audit(NDA_HISTORY_TABLE, nda_id, action, user_id, metadata, old_values)
 
     def _record_vendor_history(
         self,
@@ -997,15 +1233,18 @@ class NdaService:
         action: str,
         user_id: Optional[str],
         metadata: Optional[dict] = None,
+        old_values: Optional[dict] = None,
     ) -> None:
 
         values = {key: value for key, value in (metadata or {}).items() if value is not None}
+        previous = {key: value for key, value in (old_values or {}).items() if value is not None}
         self.nda_dao.create_audit_log(
             AuditLog(
                 table_name=table_name,
                 record_id=record_id,
                 action=action,
                 changed_by=user_id,
+                old_values=previous or None,
                 new_values=values or None,
             )
         )

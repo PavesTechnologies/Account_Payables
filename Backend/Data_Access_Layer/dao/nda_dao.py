@@ -144,6 +144,20 @@ class NdaDAO:
             .first()
         )
 
+    def get_nda_by_id_for_update(self, nda_id: int) -> Optional[VendorNda]:
+        """Same as get_nda_by_id but takes a row lock (SELECT ... FOR UPDATE)
+        held until the caller commits or rolls back. Used by signed-document
+        uploads so two concurrent uploads cannot both claim the same revision
+        - and therefore the same S3 key - for one NDA."""
+
+        return (
+            self.db.query(VendorNda)
+            .options(selectinload(VendorNda.status))
+            .filter(VendorNda.nda_id == nda_id)
+            .with_for_update(of=VendorNda)
+            .first()
+        )
+
     def update_nda_content(
         self,
         nda: VendorNda,

@@ -307,6 +307,13 @@ class InvoiceOCRReviewRequest(BaseModel):
     purchase_category_id: Optional[int] = None
     lines: Optional[List[InvoiceLineReviewRequest]] = None
 
+
+class InvoicePOLinkRequest(BaseModel):
+    """Link an existing purchase order to an invoice - by the PO's id (as listed in
+    Procurement), never by a free-text PO number."""
+    po_id: int = Field(..., gt=0)
+
+
 class UploadDocumentResponse(BaseModel):
     status: str
     message: str
