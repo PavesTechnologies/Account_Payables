@@ -4,6 +4,7 @@ it (JWTMiddleware already rejects unauthenticated requests); WHAT comes back
 is decided server-side from the caller's own JWT permissions/roles by
 DashboardService - a user with no AP permissions gets empty sections, never
 someone else's data. No user id is accepted from the client."""
+import logging
 from datetime import date
 from typing import Optional
 
@@ -17,7 +18,15 @@ from Backend.Business_Layer.services.action_center_service import ActionCenterSe
 from Backend.Business_Layer.services.role_dashboard_service import RoleDashboardService
 
 from Backend.API_Layer.interface.dashboard_interface import DashboardActivityPageDTO, DashboardSummaryDTO
+from Backend.API_Layer.interface.finance_overview_interface import FinanceOverviewApDTO, FinanceOverviewOptionsDTO
 from Backend.Business_Layer.services.dashboard_service import ACTIVITY_PAGE_SIZE, DashboardService
+from Backend.Business_Layer.services.finance_overview_service import (
+    DEFAULT_TREND_MONTHS,
+    FINANCE_OVERVIEW_PERMISSIONS,
+    FinanceOverviewService,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -76,6 +85,61 @@ def get_finance_dashboard(http_request: Request):
         return JSONResponse(jsonable_encoder(APReportingService(http_request.state.db).finance_dashboard(user)))
     except Exception:
         raise HTTPException(status_code=500, detail="Failed to build the finance dashboard")
+
+
+@router.get("/finance-overview/ap", response_model=FinanceOverviewApDTO)
+def get_finance_overview_ap(
+    http_request: Request,
+    from_date: date = Query(..., description="Start of the selected period (inclusive)"),
+    to_date: date = Query(..., description="End of the selected period (inclusive). Balances are a snapshot AS AT this date."),
+    prev_from_date: Optional[date] = Query(None, description="Comparison period start; omit to skip the period-on-period deltas"),
+    prev_to_date: Optional[date] = Query(None, description="Comparison period end; must be given with prev_from_date"),
+    vendor_id: Optional[int] = Query(None, description="Single vendor; omit for all vendors"),
+    department_id: Optional[int] = Query(None, description="Single department; omit for all departments"),
+    trend_min_months: int = Query(DEFAULT_TREND_MONTHS, ge=1, le=36, description="Least months of monthly series, extended back from to_date"),
+):
+    """The AP half of the cross-module Financial Overview page (/finance/dashboard):
+    billed / paid for the period, payables and ageing as at its end, per-vendor and
+    per-category breakdowns, and the live approval / overdue / upcoming queues.
+
+    Same permission as /dashboard/finance (PAYMENT_VIEW or PAYMENT_PROCESS) - this is
+    company-wide payables, not one user's work list."""
+    user = getattr(http_request.state, "user", None)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if not has_permissions(user, FINANCE_OVERVIEW_PERMISSIONS):
+        raise HTTPException(status_code=403, detail="You do not have permission to access this resource")
+    try:
+        return FinanceOverviewService(http_request.state.db).ap_overview(
+            from_date=from_date,
+            to_date=to_date,
+            prev_from_date=prev_from_date,
+            prev_to_date=prev_to_date,
+            vendor_id=vendor_id,
+            department_id=department_id,
+            trend_min_months=trend_min_months,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception:
+        logger.exception("Failed to build the AP financial overview")
+        raise HTTPException(status_code=500, detail="Failed to build the financial overview")
+
+
+@router.get("/finance-overview/options", response_model=FinanceOverviewOptionsDTO)
+def get_finance_overview_options(http_request: Request):
+    """Choices for the Financial Overview's vendor and department filters: only
+    vendors and departments that actually appear on an AP invoice."""
+    user = getattr(http_request.state, "user", None)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if not has_permissions(user, FINANCE_OVERVIEW_PERMISSIONS):
+        raise HTTPException(status_code=403, detail="You do not have permission to access this resource")
+    try:
+        return FinanceOverviewService(http_request.state.db).options()
+    except Exception:
+        logger.exception("Failed to load the financial overview filter options")
+        raise HTTPException(status_code=500, detail="Failed to load the filter options")
 
 
 @router.get("/views")
