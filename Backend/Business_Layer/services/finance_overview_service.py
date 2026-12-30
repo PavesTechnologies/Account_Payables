@@ -9,13 +9,29 @@ and what needs doing?
 Two kinds of figure, and the difference matters:
 
   Flow      billed, paid - sum of records DATED INSIDE the period.
-  Balance   outstanding, overdue, ageing - a SNAPSHOT as at period.to_date,
-            rebuilt from cleared allocations up to that date. invoice.amount_paid
-            is deliberately not used here: it is the balance right now, so using
-            it for a historical period would understate what was owed back then.
+  Balance   outstanding, overdue, ageing, and the three work queues - a
+            SNAPSHOT as at period.to_date, rebuilt from cleared allocations up
+            to that date. invoice.amount_paid is deliberately not used here: it
+            is the balance right now, so using it for a historical period would
+            understate what was owed back then.
 
-Amount rules follow ap_reporting_service so the two screens never disagree:
-an invoice is a payable once it is approved onward, a disputed invoice stays on
+Every balance in the response shares that one date, the queues included. They
+used to be built against today instead, which let a past period report
+overdue_count 3 beside an empty overdue list: the bills had been paid since.
+On the current period to_date is today, so the queues are live as before.
+
+Amount rules are ap_reporting_service's, so the two screens never disagree:
+
+  billed       invoice.net_amount - the full value of what the vendor billed.
+  net_payable  net_amount - TDS - applied credit notes. TDS is withheld and
+               remitted to the government, never paid to the vendor, so an
+               invoice settled in full still leaves net_amount - paid > 0.
+               Ageing that difference would report every paid invoice as
+               overdue, which is why the balance is taken against net_payable.
+  outstanding  max(net_payable - cleared - reserved, 0), as at the date asked
+               for.
+
+An invoice is a payable once it is approved onward, a disputed invoice stays on
 the books, and a rejected one never counts. Money is not summed across
 currencies - if the filtered set spans more than one, the response says so in
 `currency_note` and reports the dominant currency only.
@@ -29,6 +45,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from Backend.Business_Layer.services.vendor_note_service import applied_notes_totals
 from Backend.Data_Access_Layer.dao.finance_overview_dao import FinanceOverviewDAO
 
 logger = logging.getLogger(__name__)
@@ -50,6 +67,9 @@ RECOGNISED_STATUSES = ("APPROVED", "READY_FOR_PAYMENT", "PARTIALLY_PAID", "PAID"
 IN_FLIGHT_STATUSES = ("PENDING_APPROVAL", "OCR_REVIEW_PENDING", "OCR_REVIEWED", "RETURNED_FOR_REVIEW", "OCR_FAILED")
 #: Never counted anywhere: not a liability and not spend.
 EXCLUDED_STATUSES = (REJECTED, DRAFT)
+#: A TDS determination only withholds money once it is settled; the same test
+#: ap_reporting_service applies, so the two screens deduct the same amounts.
+TDS_WITHHELD_STATUSES = ("DETERMINED", "VERIFIED")
 
 QUEUE_KIND = {
     "PENDING_APPROVAL": "Invoice approval",
@@ -67,7 +87,7 @@ AGEING_BUCKETS: Tuple[Tuple[str, str, int, Optional[int]], ...] = (
     ("d90p", "90+", 91, None),
 )
 
-#: Window for the "payments coming up" queue, in days from today.
+#: Window for the "payments coming up" queue, in days from the period end.
 UPCOMING_DAYS = 30
 #: Trend charts always show at least this much context, however short the period.
 DEFAULT_TREND_MONTHS = 6
@@ -117,7 +137,14 @@ class _ApInvoice:
     status: Optional[str]
     status_label: Optional[str]
     currency: str
+    #: What the vendor billed: invoice.net_amount. This is the "billed" figure
+    #: and the face value shown on a queue row.
     amount: Decimal
+    #: What is actually payable to the vendor: amount less TDS withheld and any
+    #: applied credit notes. Balances and ageing are taken against this.
+    net_payable: Decimal
+    #: Committed by a SCHEDULED/SENT payment: no longer payable, not yet paid.
+    reserved: Decimal
     invoice_date: datetime.date
     received_date: datetime.date
     due_date: Optional[datetime.date]
@@ -128,6 +155,9 @@ class _ApInvoice:
     exception: Optional[str]
     #: Cleared allocations against this invoice: [(date, amount)], oldest first.
     payments: List[Tuple[datetime.date, Decimal]]
+    #: The day the report is being run, so balance_at knows which dates are
+    #: history (reserved money had not been committed yet) and which are now.
+    today: datetime.date
 
     @property
     def recognised(self) -> bool:
@@ -141,8 +171,20 @@ class _ApInvoice:
         return _money(sum((amount for when, amount in self.payments if when <= date), ZERO))
 
     def balance_at(self, date: datetime.date) -> Decimal:
-        """What was still owed on this invoice at the close of `date`."""
-        return max(_money(self.amount - self.paid_by(date)), ZERO)
+        """What was still owed to the vendor at the close of `date`.
+
+        Taken against net_payable, not the billed amount: the TDS withheld on an
+        invoice is never paid to the vendor, so measuring against the full
+        amount would leave every settled invoice looking part-paid and overdue.
+
+        `reserved` is what a raised-but-uncleared payment has committed. That is
+        a fact about now, not about a past date - there is no record of when
+        each one was scheduled - so it is only taken off the live snapshot.
+        """
+        balance = self.net_payable - self.paid_by(date)
+        if date >= self.today:
+            balance -= self.reserved
+        return max(_money(balance), ZERO)
 
     def on_books_at(self, date: datetime.date) -> bool:
         """A payable on `date`: recognised, and raised on or before it.
@@ -181,10 +223,10 @@ class FinanceOverviewService:
     ) -> Dict[str, Any]:
         self._validate(from_date, to_date, prev_from_date, prev_to_date)
 
-        # Everything raised up to the later of the period end and today: the
-        # period figures need the former, the live queues the latter.
-        horizon = max(to_date, self.today)
-        invoices = self._load(horizon, vendor_id, department_id)
+        # Everything raised on or before the period end. Every figure in the
+        # response is taken as at that date, queues included, so nothing later
+        # can affect it.
+        invoices = self._load(to_date, vendor_id, department_id)
 
         currency, currency_note = self._resolve_currency(invoices)
         in_currency = [i for i in invoices if i.currency == currency]
@@ -214,7 +256,7 @@ class FinanceOverviewService:
             "monthly": self._monthly(in_currency, from_date, to_date, trend_min_months),
             "vendors": self._vendors(in_currency, from_date, to_date),
             "spend_by_category": self._spend_by_category(in_currency, from_date, to_date),
-            "queues": self._queues(in_currency),
+            "queues": self._queues(in_currency, to_date),
         }
 
     def options(self) -> Dict[str, Any]:
@@ -247,6 +289,10 @@ class FinanceOverviewService:
         decisions = self.dao.decision_dates(ids)
         received = self.dao.received_dates(ids)
         issues = self.dao.open_issues(ids)
+        reserved = self.dao.reserved_by_invoice(ids)
+        # Credit notes already applied reduce what is payable, exactly as they
+        # do on the AP dashboard - same helper, so the two cannot drift.
+        notes = applied_notes_totals(self.db, ids)
 
         allocations: Dict[int, List[Tuple[datetime.date, Decimal]]] = defaultdict(list)
         for invoice_id, _vendor_id, paid_on, amount, _code in self.dao.cleared_allocations(
@@ -257,7 +303,12 @@ class FinanceOverviewService:
 
         out = []
         for (invoice, v_id, vendor_name, status_code, status_name,
-             currency_code, _symbol, department, category, term, term_name) in rows:
+             currency_code, _symbol, department, category, term, term_name, tds) in rows:
+            amount = _money(invoice.net_amount)
+            tds_amount = _money(tds.tds_amount) if (
+                tds is not None and tds.tds_applicable
+                and tds.determination_status in TDS_WITHHELD_STATUSES
+            ) else ZERO
             out.append(_ApInvoice(
                 invoice_id=invoice.invoice_id,
                 number=invoice.invoice_number,
@@ -266,7 +317,9 @@ class FinanceOverviewService:
                 status=status_code,
                 status_label=status_name,
                 currency=currency_code or BASE_CURRENCY,
-                amount=_money(invoice.net_amount),
+                amount=amount,
+                net_payable=_money(amount - tds_amount - notes.get(invoice.invoice_id, ZERO)),
+                reserved=_money(reserved.get(invoice.invoice_id, ZERO)),
                 invoice_date=invoice.invoice_date,
                 # No inbound document means the invoice was keyed in by hand:
                 # the day the record was created is when AP got it.
@@ -279,6 +332,7 @@ class FinanceOverviewService:
                 terms=self._term_label(term, term_name),
                 exception=issues.get(invoice.invoice_id),
                 payments=sorted(allocations.get(invoice.invoice_id, [])),
+                today=self.today,
             ))
         return out
 
@@ -442,7 +496,8 @@ class FinanceOverviewService:
                 "vendor_id": invoice.vendor_id, "name": invoice.vendor,
                 "department": invoice.department, "terms": invoice.terms,
                 "billed": ZERO, "paid": ZERO, "paid_invoices": 0, "on_time": 0,
-                "by_category": defaultdict(Decimal),
+                "by_category": defaultdict(Decimal), "last_category": None,
+                "last_seen": None,
             })
             if not invoice.excluded and self._in_period(invoice.invoice_date, start, end):
                 row["billed"] = _money(row["billed"] + invoice.amount)
@@ -450,6 +505,12 @@ class FinanceOverviewService:
                     row["by_category"][invoice.category] += invoice.amount
             row["department"] = row["department"] or invoice.department
             row["terms"] = row["terms"] or invoice.terms
+            # A vendor can show up on nothing but an outstanding balance carried
+            # in from before the period, with no in-period spend to rank
+            # categories by. Keep the latest category seen so the row is still
+            # labelled instead of reading as uncategorised.
+            if invoice.category and (row["last_seen"] is None or invoice.invoice_date >= row["last_seen"]):
+                row["last_category"], row["last_seen"] = invoice.category, invoice.invoice_date
 
             for when, amount in invoice.payments:
                 if start <= when <= end:
@@ -470,10 +531,11 @@ class FinanceOverviewService:
             if not (row["billed"] or row["paid"] or party["outstanding"]):
                 continue
             categories = row.pop("by_category")
+            row.pop("last_seen")
             out.append({
                 "vendor_id": vendor_id,
                 "name": row["name"],
-                "category": max(categories, key=categories.get) if categories else None,
+                "category": max(categories, key=categories.get) if categories else row["last_category"],
                 "department": row["department"],
                 "terms": row["terms"],
                 "billed": _str(row["billed"]),
@@ -508,37 +570,47 @@ class FinanceOverviewService:
         ]
 
     # =================================================================
-    # Live action queues (as of today, not the selected period)
+    # Action queues (as at the period end, like every other figure here)
     # =================================================================
-    def _queues(self, invoices: List[_ApInvoice]) -> Dict[str, List[Dict[str, Any]]]:
-        today = self.today
-        horizon = today + datetime.timedelta(days=UPCOMING_DAYS)
+    def _queues(self, invoices: List[_ApInvoice], as_of: datetime.date) -> Dict[str, List[Dict[str, Any]]]:
+        """The three work lists, as at `as_of` - the end of the period asked for.
+
+        Anchored to the period and not to today, so the lists agree with the
+        figures beside them. Built against today, a past period reported
+        overdue_count 3 next to an empty overdue list, because the bills it
+        counted had since been paid: the same screen contradicting itself.
+        On the current period `as_of` is today, so the lists are live.
+        """
+        horizon = as_of + datetime.timedelta(days=UPCOMING_DAYS)
         approvals, overdue, upcoming = [], [], []
 
         for invoice in invoices:
-            if invoice.status in IN_FLIGHT_STATUSES and invoice.pending_at(today):
+            if invoice.status in IN_FLIGHT_STATUSES and invoice.pending_at(as_of):
                 approvals.append(self._queue_item(
-                    invoice, today,
+                    invoice, as_of,
                     kind=QUEUE_KIND.get(invoice.status, "Invoice review"),
                     waiting_since=invoice.received_date,
-                    age_days=(today - invoice.received_date).days,
+                    age_days=(as_of - invoice.received_date).days,
                 ))
                 continue
 
-            if not invoice.on_books_at(today) or invoice.balance_at(today) <= 0 or invoice.due_date is None:
+            if not invoice.on_books_at(as_of) or invoice.balance_at(as_of) <= 0 or invoice.due_date is None:
                 continue
-            if invoice.due_date < today:
+            label = self._payment_state_at(invoice, as_of)
+            if invoice.due_date < as_of:
                 overdue.append(self._queue_item(
-                    invoice, today, kind="Payable overdue",
+                    invoice, as_of, kind="Payable overdue",
                     waiting_since=invoice.due_date,
-                    age_days=(today - invoice.due_date).days,
+                    age_days=(as_of - invoice.due_date).days,
+                    status_label=label,
                 ))
             elif invoice.due_date <= horizon:
                 upcoming.append(self._queue_item(
-                    invoice, today, kind="Vendor payment",
+                    invoice, as_of, kind="Vendor payment",
                     waiting_since=invoice.due_date,
                     # Days until the money is due, so the page can sort by urgency.
-                    age_days=(invoice.due_date - today).days,
+                    age_days=(invoice.due_date - as_of).days,
+                    status_label=label,
                 ))
 
         approvals.sort(key=lambda r: r["age_days"], reverse=True)
@@ -546,8 +618,22 @@ class FinanceOverviewService:
         upcoming.sort(key=lambda r: r["age_days"])
         return {"approvals": approvals, "overdue": overdue, "upcoming": upcoming}
 
+    def _payment_state_at(self, invoice: _ApInvoice, as_of: datetime.date) -> Optional[str]:
+        """How to label an invoice that still owed money on `as_of`.
+
+        invoice.status is a live field. On a past period it contradicts the row
+        it sits on: an October bill settled in November reads "Paid" beside the
+        balance that really was outstanding on 31 October - the same mixed
+        tense this screen used to show. For a past date, state what the
+        payments say about that date instead of asserting today's status.
+        """
+        if as_of >= self.today:
+            return invoice.status_label
+        return "Partially paid" if invoice.paid_by(as_of) > 0 else "Unpaid"
+
     @staticmethod
-    def _queue_item(invoice: _ApInvoice, today, kind: str, waiting_since, age_days: int) -> Dict[str, Any]:
+    def _queue_item(invoice: _ApInvoice, as_of, kind: str, waiting_since, age_days: int,
+                    status_label: Optional[str] = None) -> Dict[str, Any]:
         return {
             "invoice_id": invoice.invoice_id,
             "number": invoice.number,
@@ -556,13 +642,13 @@ class FinanceOverviewService:
             "department": invoice.department,
             "category": invoice.category,
             "amount": _str(invoice.amount),
-            "balance": _str(invoice.balance_at(today)),
+            "balance": _str(invoice.balance_at(as_of)),
             "currency": invoice.currency,
             "invoice_date": invoice.invoice_date,
             "received_date": invoice.received_date,
             "due_date": invoice.due_date,
             "status": invoice.status,
-            "status_label": invoice.status_label,
+            "status_label": status_label if status_label is not None else invoice.status_label,
             "kind": kind,
             "waiting_since": waiting_since,
             "age_days": age_days,
