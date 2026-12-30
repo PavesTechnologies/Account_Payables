@@ -25,9 +25,13 @@ from Backend.Data_Access_Layer.models.master import Currency, PaymentTerm, Statu
 from Backend.Data_Access_Layer.models.payment import Payment, PaymentInvoice
 from Backend.Data_Access_Layer.models.payment_terms import InvoicePaymentTerm
 from Backend.Data_Access_Layer.models.purchase import Department, PurchaseCategory
+from Backend.Data_Access_Layer.models.tds import InvoiceTds
 from Backend.Data_Access_Layer.models.vendor import Vendor
 
 CLEARED_PAYMENT_CODE = "CLEARED"
+#: Allocations on a payment that is raised but has not cleared: the money is
+#: committed and is no longer payable, though it has not left the bank.
+PENDING_PAYMENT_CODES = ("SCHEDULED", "SENT")
 #: An approval row is a *decision* only once it has finished one way or the other.
 DECIDED_APPROVAL_STATUSES = ("APPROVED", "REJECTED")
 
@@ -55,7 +59,7 @@ class FinanceOverviewDAO:
 
         Returns (Invoice, vendor_id, vendor_name, status_code, status_name,
         currency_code, currency_symbol, department_name, category_name,
-        InvoicePaymentTerm|None, term_name).
+        InvoicePaymentTerm|None, term_name, InvoiceTds|None).
         """
         query = (
             self.db.query(
@@ -70,6 +74,7 @@ class FinanceOverviewDAO:
                 PurchaseCategory.name,
                 InvoicePaymentTerm,
                 PaymentTerm.term_name,
+                InvoiceTds,
             )
             .join(Vendor, Vendor.vendor_id == Invoice.vendor_id)
             .outerjoin(StatusMaster, StatusMaster.status_id == Invoice.status_id)
@@ -78,6 +83,7 @@ class FinanceOverviewDAO:
             .outerjoin(PurchaseCategory, PurchaseCategory.id == Invoice.purchase_category_id)
             .outerjoin(InvoicePaymentTerm, InvoicePaymentTerm.invoice_id == Invoice.invoice_id)
             .outerjoin(PaymentTerm, PaymentTerm.payment_term_id == Invoice.payment_term_id)
+            .outerjoin(InvoiceTds, InvoiceTds.invoice_id == Invoice.invoice_id)
             .filter(Invoice.invoice_date <= to_date)
         )
         if vendor_id is not None:
@@ -127,6 +133,26 @@ class FinanceOverviewDAO:
         if department_id is not None:
             query = query.filter(Invoice.department_id == department_id)
         return query.order_by(paid_on.asc()).all()
+
+    def reserved_by_invoice(self, invoice_ids: Iterable[int]) -> dict:
+        """{invoice_id: amount committed by payments raised but not yet cleared}.
+
+        Same rule as ap_reporting_dao: a SCHEDULED or SENT payment has taken the
+        money out of what is still payable, even though it is not in
+        amount_paid yet, so a part-paid invoice is never counted twice.
+        """
+        ids = list(invoice_ids)
+        if not ids:
+            return {}
+        rows = (
+            self.db.query(PaymentInvoice.invoice_id, func.coalesce(func.sum(PaymentInvoice.allocated_amount), 0))
+            .join(Payment, Payment.payment_id == PaymentInvoice.payment_id)
+            .join(StatusMaster, StatusMaster.status_id == Payment.status_id)
+            .filter(PaymentInvoice.invoice_id.in_(ids), StatusMaster.status_code.in_(PENDING_PAYMENT_CODES))
+            .group_by(PaymentInvoice.invoice_id)
+            .all()
+        )
+        return {invoice_id: amount for invoice_id, amount in rows}
 
     # -----------------------------------------------------------------
     # Processing timeline

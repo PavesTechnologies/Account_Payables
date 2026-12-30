@@ -28,24 +28,32 @@ def _invoice(invoice_id, net, invoice_date, due_date, created=None):
     )
 
 
+def _tds(amount, applicable=True, status="VERIFIED"):
+    return SimpleNamespace(tds_amount=Decimal(amount), tds_applicable=applicable,
+                           determination_status=status)
+
+
 def _row(invoice_id, status, net, invoice_date, due_date, vendor_id=1, vendor="CloudNest",
-         currency="INR", department="Engineering", category="Cloud & Hosting", created=None):
+         currency="INR", department="Engineering", category="Cloud & Hosting", created=None,
+         tds=None):
     """One row in the shape FinanceOverviewDAO.invoice_rows_upto returns."""
     return (
         _invoice(invoice_id, net, invoice_date, due_date, created),
         vendor_id, vendor, status, status.replace("_", " ").title(),
-        currency, "₹", department, category, None, "Net 30",
+        currency, "₹", department, category, None, "Net 30", tds,
     )
 
 
 class FakeDAO:
-    def __init__(self, rows, allocations=None, decisions=None, received=None, issues=None):
+    def __init__(self, rows, allocations=None, decisions=None, received=None, issues=None,
+                 reserved=None):
         self.rows = rows
         #: [(invoice_id, vendor_id, paid_on, amount, currency)]
         self.allocations = allocations or []
         self.decisions = decisions or {}
         self.received = received or {}
         self.issues = issues or {}
+        self.reserved = reserved or {}
 
     def invoice_rows_upto(self, to_date, vendor_id=None, department_id=None):
         return [r for r in self.rows if r[0].invoice_date <= to_date
@@ -62,6 +70,9 @@ class FakeDAO:
 
     def received_dates(self, ids):
         return {i: d for i, d in self.received.items() if i in set(ids)}
+
+    def reserved_by_invoice(self, ids):
+        return {i: a for i, a in self.reserved.items() if i in set(ids)}
 
     def open_issues(self, ids):
         return {i: t for i, t in self.issues.items() if i in set(ids)}
@@ -271,7 +282,7 @@ def test_spend_by_category_is_sorted_and_groups_uncategorised():
 
 
 # ---------------------------------------------------------------------------
-# Live queues
+# Action queues
 # ---------------------------------------------------------------------------
 def test_queues_split_by_what_each_invoice_is_waiting_for():
     dao = FakeDAO(
@@ -284,19 +295,46 @@ def test_queues_split_by_what_each_invoice_is_waiting_for():
         received={1: D(2026, 12, 21)},
     )
     queues = service(dao).ap_overview(D(2026, 12, 1), D(2026, 12, 31))["queues"]
+    # Every age is counted to the period end, 31 December.
     assert [i["invoice_id"] for i in queues["approvals"]] == [1]
-    assert queues["approvals"][0]["age_days"] == 8
+    assert queues["approvals"][0]["age_days"] == 10   # received 21 Dec
     assert [i["invoice_id"] for i in queues["overdue"]] == [2]
-    assert queues["overdue"][0]["age_days"] == 28
+    assert queues["overdue"][0]["age_days"] == 30     # due 1 Dec
     assert [i["invoice_id"] for i in queues["upcoming"]] == [3]
-    assert queues["upcoming"][0]["age_days"] == 12
+    assert queues["upcoming"][0]["age_days"] == 10    # due 10 Jan
 
 
-def test_queues_are_live_and_ignore_the_selected_period():
-    """A payment due next week is coming up whatever period is on screen."""
-    dao = FakeDAO([_row(1, "READY_FOR_PAYMENT", "300", D(2026, 12, 1), D(2027, 1, 3))])
-    out = service(dao).ap_overview(D(2026, 1, 1), D(2026, 1, 31))
-    assert [i["invoice_id"] for i in out["queues"]["upcoming"]] == [1]
+def test_queues_are_taken_as_at_the_period_end_not_today():
+    """The queues must agree with the figures printed beside them.
+
+    Built against today, a past period put a count in overdue_count and left
+    the overdue list empty, because the bill had been paid in the meantime -
+    one screen contradicting itself. Both are now as at the period end.
+    """
+    dao = FakeDAO(
+        [_row(1, "APPROVED", "300", D(2026, 10, 1), D(2026, 10, 20))],
+        # Settled in November, so by TODAY (29 Dec) there is nothing to chase.
+        allocations=[(1, 1, D(2026, 11, 15), Decimal("300"), "INR")],
+    )
+    october = service(dao).ap_overview(D(2026, 10, 1), D(2026, 10, 31))
+    assert october["metrics"]["overdue_count"] == 1
+    assert [i["invoice_id"] for i in october["queues"]["overdue"]] == [1]
+    assert october["queues"]["overdue"][0]["age_days"] == 11   # due 20 Oct
+
+    december = service(dao).ap_overview(D(2026, 12, 1), D(2026, 12, 31))
+    assert december["metrics"]["overdue_count"] == 0
+    assert december["queues"]["overdue"] == []
+
+
+def test_a_payment_falling_due_after_the_period_is_not_coming_up_yet():
+    """"Coming up" is the 30 days after the period end, so a period months
+    back does not advertise work that belongs to a later one."""
+    dao = FakeDAO([_row(1, "READY_FOR_PAYMENT", "300", D(2026, 1, 5), D(2027, 1, 3))])
+    january = service(dao).ap_overview(D(2026, 1, 1), D(2026, 1, 31))
+    assert january["queues"]["upcoming"] == []
+
+    december = service(dao).ap_overview(D(2026, 12, 1), D(2026, 12, 31))
+    assert [i["invoice_id"] for i in december["queues"]["upcoming"]] == [1]
 
 
 def test_a_paid_invoice_leaves_the_queues():
@@ -368,3 +406,103 @@ def test_invalid_periods_are_rejected(args, message):
 def test_a_half_given_comparison_period_is_rejected():
     with pytest.raises(ValueError, match="together"):
         service(FakeDAO([])).ap_overview(D(2026, 12, 1), D(2026, 12, 31), prev_from_date=D(2026, 11, 1))
+
+
+# ---------------------------------------------------------------------------
+# What is actually payable: TDS, credit notes and money already committed
+# ---------------------------------------------------------------------------
+def test_tds_withheld_is_not_owed_to_the_vendor():
+    """The bug this guards: TDS is remitted to the government, never paid to the
+    vendor, so an invoice settled in full leaves net_amount - paid > 0. Ageing
+    that residual reported every paid invoice as an overdue payable."""
+    dao = FakeDAO(
+        [_row(1, "PAID", "110000", D(2026, 11, 1), D(2026, 11, 30), tds=_tds("11000"))],
+        allocations=[(1, 1, D(2026, 11, 20), Decimal("99000"), "INR")],
+    )
+    out = service(dao).ap_overview(D(2026, 11, 1), D(2026, 11, 30))
+
+    assert out["metrics"]["outstanding"] == "0.00"
+    assert out["metrics"]["overdue_count"] == 0
+    assert out["queues"]["overdue"] == []
+    # Billed is still the face value of the invoice: TDS does not shrink spend.
+    assert out["metrics"]["billed"] == "110000.00"
+
+
+def test_a_tds_invoice_settled_in_full_counts_as_paid_on_time():
+    dao = FakeDAO(
+        [_row(1, "PAID", "110000", D(2026, 11, 1), D(2026, 11, 30), tds=_tds("11000"))],
+        allocations=[(1, 1, D(2026, 11, 20), Decimal("99000"), "INR")],
+    )
+    vendor = service(dao).ap_overview(D(2026, 11, 1), D(2026, 11, 30))["vendors"][0]
+    assert vendor["paid_invoices"] == 1
+    assert vendor["on_time_pct"] == 100.0
+
+
+def test_tds_is_only_withheld_once_the_determination_is_settled():
+    """A draft determination has not been applied to the payment yet."""
+    dao = FakeDAO([_row(1, "APPROVED", "110000", D(2026, 11, 1), D(2026, 11, 30),
+                        tds=_tds("11000", status="DRAFT"))])
+    out = service(dao).ap_overview(D(2026, 11, 1), D(2026, 11, 30))
+    assert out["metrics"]["outstanding"] == "110000.00"
+
+
+def test_tds_marked_not_applicable_is_ignored():
+    dao = FakeDAO([_row(1, "APPROVED", "110000", D(2026, 11, 1), D(2026, 11, 30),
+                        tds=_tds("11000", applicable=False))])
+    out = service(dao).ap_overview(D(2026, 11, 1), D(2026, 11, 30))
+    assert out["metrics"]["outstanding"] == "110000.00"
+
+
+def test_a_scheduled_payment_takes_its_amount_out_of_outstanding():
+    """Same rule as ap_reporting_service: a SCHEDULED or SENT payment has
+    committed the money even though it has not cleared, so it is not still
+    payable and a part-paid invoice is never counted twice."""
+    dao = FakeDAO(
+        [_row(1, "READY_FOR_PAYMENT", "10000", D(2026, 12, 1), D(2026, 12, 31))],
+        reserved={1: Decimal("4000")},
+    )
+    out = service(dao).ap_overview(D(2026, 12, 1), D(2026, 12, 31))
+    assert out["metrics"]["outstanding"] == "6000.00"
+
+
+def test_money_committed_today_does_not_change_a_past_balance():
+    """A payment scheduled now did not exist last month, so the historical
+    trend must not be rewritten by it."""
+    dao = FakeDAO(
+        [_row(1, "READY_FOR_PAYMENT", "10000", D(2026, 10, 1), D(2026, 10, 31))],
+        reserved={1: Decimal("4000")},
+    )
+    out = service(dao).ap_overview(D(2026, 10, 1), D(2026, 10, 31))
+    assert out["metrics"]["outstanding"] == "10000.00"
+
+
+def test_a_historical_queue_row_is_not_labelled_with_todays_status():
+    """invoice.status is a live field, so an October row for a bill settled in
+    November read "Paid" beside the balance that really was outstanding on 31
+    October. A past row states what the payments say about that date."""
+    dao = FakeDAO(
+        [_row(1, "PAID", "300", D(2026, 10, 1), D(2026, 10, 20))],
+        allocations=[(1, 1, D(2026, 11, 15), Decimal("300"), "INR")],
+    )
+    row = service(dao).ap_overview(D(2026, 10, 1), D(2026, 10, 31))["queues"]["overdue"][0]
+    assert row["status_label"] == "Unpaid"
+    assert row["balance"] == "300.00"
+    # The underlying status code is untouched, for anything that keys off it.
+    assert row["status"] == "PAID"
+
+
+def test_a_part_paid_historical_row_says_so():
+    dao = FakeDAO(
+        [_row(1, "PARTIALLY_PAID", "300", D(2026, 10, 1), D(2026, 10, 20))],
+        allocations=[(1, 1, D(2026, 10, 10), Decimal("100"), "INR")],
+    )
+    row = service(dao).ap_overview(D(2026, 10, 1), D(2026, 10, 31))["queues"]["overdue"][0]
+    assert row["status_label"] == "Partially paid"
+    assert row["balance"] == "200.00"
+
+
+def test_a_live_queue_row_keeps_the_real_status():
+    """Nothing changes on the current period: there is no past to misreport."""
+    dao = FakeDAO([_row(1, "READY_FOR_PAYMENT", "300", D(2026, 12, 1), D(2026, 12, 10))])
+    row = service(dao).ap_overview(D(2026, 12, 1), D(2026, 12, 31))["queues"]["overdue"][0]
+    assert row["status_label"] == "Ready For Payment"
